@@ -113,6 +113,13 @@ const hqResult = await ActualizeImagePicker.pickImages({
     videoQuality: 'high',
     maxImages: 3
 });
+
+// Show an indicator while large photos are copied and resized after the picker closes (Android)
+const photos = await ActualizeImagePicker.pickImages({
+    maxImages: 10,
+    onProcessing: (update) => showSpinner(`Preparing ${update.count} photos...`)
+});
+hideSpinner(); // the promise resolves with the final result, as above
 ```
 
 **Optional Parameters**

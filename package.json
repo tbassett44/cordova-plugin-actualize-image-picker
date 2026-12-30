@@ -1,6 +1,6 @@
 {
   "name": "cordova-plugin-actualize-image-picker",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "Simple Image Picker with multiple selection capability",
   "files": [
     "src/**/*",
