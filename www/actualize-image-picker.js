@@ -26,7 +26,28 @@ function createCordovaFunction(actionName, module = DEFAULT_MODULE) {
 function createCordovaPromise(actionName, module = DEFAULT_MODULE) {
   const cordovaFunction = createCordovaFunction(actionName, module)
   return (options) => {
-    return new Promise((resolve, reject) => cordovaFunction(resolve, reject, options))
+    // onProcessing is called once the picker closes, while the picked media is still being copied.
+    // Functions can't cross the bridge, so it stays here and the native side is only told to report.
+    let onProcessing = null;
+    let nativeOptions = options;
+    if (options && typeof options.onProcessing === "function") {
+      onProcessing = options.onProcessing;
+      nativeOptions = Object.assign({}, options, { reportProcessing: true });
+      delete nativeOptions.onProcessing;
+    }
+    return new Promise((resolve, reject) => cordovaFunction((result) => {
+      if (result && result.status === "PROCESSING") {
+        if (onProcessing) {
+          try {
+            onProcessing(result);
+          } catch (e) {
+            console.error("[ActualizeImagePicker] onProcessing failed", e);
+          }
+        }
+        return;
+      }
+      resolve(result);
+    }, reject, nativeOptions))
   }
 }
 

@@ -30,6 +30,7 @@ import org.apache.cordova.CordovaInterface;
 import org.apache.cordova.CordovaPlugin;
 import org.apache.cordova.CordovaWebView;
 import org.apache.cordova.CallbackContext;
+import org.apache.cordova.PluginResult;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -62,6 +63,7 @@ public class ActualizeImagePicker extends CordovaPlugin {
     private String mediaType = "image"; // "image", "video", or "all"
     private String videoQuality = "medium"; // "low", "medium", "high", "highest", "passthrough"
     private String videoProcessingMessage = "Processing video..."; // Message for progress overlay (reserved for future use)
+    private boolean reportProcessing = false; // send a PROCESSING update as soon as the picker returns
 
     // ActivityResultLaunchers for the modern activity result API
     private ActivityResultLauncher<Intent> singleImageLauncher;
@@ -115,6 +117,7 @@ public class ActualizeImagePicker extends CordovaPlugin {
         final JSONObject jsonArgs = (args.length() > 0 ? args.getJSONObject(0) : new JSONObject());
 
         this.callbackContext = callbackContext;
+        this.reportProcessing = jsonArgs.optBoolean("reportProcessing", false);
 
         switch(action) {
             case "pickImage":
@@ -371,6 +374,9 @@ public class ActualizeImagePicker extends CordovaPlugin {
         // The callback and quality are captured now in case another pick replaces the fields.
         final CallbackContext callback = this.callbackContext;
         final int quality = this.imageQuality;
+        if (this.reportProcessing) {
+            sendProcessing(callback, 1);
+        }
         cordova.getThreadPool().execute(new Runnable() {
             @Override
             public void run() {
@@ -406,6 +412,9 @@ public class ActualizeImagePicker extends CordovaPlugin {
         // The callback and quality are captured now in case another pick replaces the fields.
         final CallbackContext callback = this.callbackContext;
         final int quality = this.imageQuality;
+        if (this.reportProcessing && mediaFilesUris.length > 0) {
+            sendProcessing(callback, mediaFilesUris.length);
+        }
         cordova.getThreadPool().execute(new Runnable() {
             @Override
             public void run() {
@@ -508,6 +517,19 @@ public class ActualizeImagePicker extends CordovaPlugin {
             }
         }
         return BitmapFactory.decodeFile(imageUri.getPath(), options);
+    }
+
+    /**
+     * Tells JS the picker has closed and the picked media is being copied, so it can show a
+     * processing indicator. The callback is kept open for the final OK result.
+     * @param callback the pick's callback context
+     * @param count how many items are being processed
+     */
+    private void sendProcessing(final CallbackContext callback, final int count) {
+        final PluginResult result = new PluginResult(PluginResult.Status.OK,
+                new JsonArgs().put("status", "PROCESSING").put("count", count).jsonObj());
+        result.setKeepCallback(true);
+        callback.sendPluginResult(result);
     }
 
     /**

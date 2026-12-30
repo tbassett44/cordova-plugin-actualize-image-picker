@@ -45,6 +45,12 @@ export interface ActualizeImagePickerSingleConfiguration {
      * Only applies to iOS. On Android, videos are currently copied without transcoding.
      */
     videoProcessingMessage?: string;
+    /**
+     * Called once the picker closes, while the picked media is still being copied and resized
+     * (Android only; large photos can take a few seconds). Use it to show a processing indicator.
+     * The returned promise still resolves only with the final result.
+     */
+    onProcessing?: (update: ActualizeImagePickerProcessingUpdate) => void;
 }
 
 export interface ActualizeImagePickerMultipleConfiguration {
@@ -74,12 +80,24 @@ export interface ActualizeImagePickerMultipleConfiguration {
      * Only applies to iOS. On Android, videos are currently copied without transcoding.
      */
     videoProcessingMessage?: string;
+    /**
+     * Called once the picker closes, while the picked media is still being copied and resized
+     * (Android only; large photos can take a few seconds). Use it to show a processing indicator.
+     * The returned promise still resolves only with the final result.
+     */
+    onProcessing?: (update: ActualizeImagePickerProcessingUpdate) => void;
 }
 
 // Results
 export interface ActualizeImagePickerGenericResult {
     status: ActualizeImagePickerStatus;
     message?: string;
+}
+
+export interface ActualizeImagePickerProcessingUpdate {
+    status: "PROCESSING";
+    /** How many picked items are being processed */
+    count: number;
 }
 
 export interface ActualizeImagePickerSingleResult {
