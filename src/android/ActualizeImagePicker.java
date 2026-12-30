@@ -34,7 +34,6 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -43,10 +42,19 @@ import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import earth.actualize.cordova.plugin.utils.JsonArgs;
 
 public class ActualizeImagePicker extends CordovaPlugin {
+
+    // Longest side of a picked image, matching phone.image.maxSide in phi
+    private static final int MAX_IMAGE_SIDE = 4096;
+
+    // Picked copies in the cache directory: unique names, removed once they are a day old
+    private static final String PICKER_FILE_PREFIX = "actualize_pick_";
+    private static final long PICKER_FILE_MAX_AGE_MS = 24L * 60 * 60 * 1000;
+    private static final AtomicInteger PICKER_FILE_COUNTER = new AtomicInteger();
 
     private CallbackContext callbackContext;
     private int imageQuality = 100;
@@ -359,18 +367,28 @@ public class ActualizeImagePicker extends CordovaPlugin {
             return;
         }
 
-        // Always process the media to convert content URI to accessible local file
-        final String outputPath = copyMediaToLocal(mediaFileUri, this.imageQuality);
-        if (outputPath == null) {
-            callbackContext.error("Failed to process media file");
-            return;
-        }
-        final String outputUri = Uri.fromFile(new File(outputPath)).toString();
+        // Decoding and re-encoding a large photo takes seconds, so it runs off the main thread.
+        // The callback and quality are captured now in case another pick replaces the fields.
+        final CallbackContext callback = this.callbackContext;
+        final int quality = this.imageQuality;
+        cordova.getThreadPool().execute(new Runnable() {
+            @Override
+            public void run() {
+                cleanUpOldPickerFiles();
+                // Always process the media to convert content URI to accessible local file
+                final String outputPath = copyMediaToLocal(mediaFileUri, quality);
+                if (outputPath == null) {
+                    callback.error("Failed to process media file");
+                    return;
+                }
+                final String outputUri = Uri.fromFile(new File(outputPath)).toString();
 
-        JsonArgs outResult = new JsonArgs();
-        outResult.put("status", "OK");
-        outResult.put("imageFileUri", outputUri);
-        callbackContext.success(outResult.jsonObj());
+                JsonArgs outResult = new JsonArgs();
+                outResult.put("status", "OK");
+                outResult.put("imageFileUri", outputUri);
+                callback.success(outResult.jsonObj());
+            }
+        });
     }
 
     /**
@@ -384,28 +402,38 @@ public class ActualizeImagePicker extends CordovaPlugin {
             return;
         }
 
-        JSONArray mediaUris = new JSONArray();
-        for(String path : mediaFilesUris) {
-            // Always process the media to convert content URI to accessible local file
-            String outPath = copyMediaToLocal(path, this.imageQuality);
-            if (outPath == null) {
-                // Skip media files that failed to process
-                continue;
+        // Decoding and re-encoding large photos takes seconds each, so it runs off the main thread.
+        // The callback and quality are captured now in case another pick replaces the fields.
+        final CallbackContext callback = this.callbackContext;
+        final int quality = this.imageQuality;
+        cordova.getThreadPool().execute(new Runnable() {
+            @Override
+            public void run() {
+                cleanUpOldPickerFiles();
+                JSONArray mediaUris = new JSONArray();
+                for(String path : mediaFilesUris) {
+                    // Always process the media to convert content URI to accessible local file
+                    String outPath = copyMediaToLocal(path, quality);
+                    if (outPath == null) {
+                        // Skip media files that failed to process
+                        continue;
+                    }
+                    try {
+                        final String mediaUri = Uri.fromFile(new File(outPath)).toString();
+                        mediaUris.put(mediaUri);
+                    } catch(Exception e) {
+                        e.printStackTrace();
+                    }
+                }
+
+                JsonArgs outResult = new JsonArgs();
+
+                outResult.put("status", "OK");
+                outResult.put("imageFilesUris", mediaUris);
+
+                callback.success(outResult.jsonObj());
             }
-            try {
-                final String mediaUri = Uri.fromFile(new File(outPath)).toString();
-                mediaUris.put(mediaUri);
-            } catch(Exception e) {
-                e.printStackTrace();
-            }
-        }
-
-        JsonArgs outResult = new JsonArgs();
-
-        outResult.put("status", "OK");
-        outResult.put("imageFilesUris", mediaUris);
-
-        callbackContext.success(outResult.jsonObj());
+        });
     }
 
     /**--------------------------------
@@ -422,46 +450,118 @@ public class ActualizeImagePicker extends CordovaPlugin {
      */
     private String copyImageToLocal(final String imagePath, final int quality) {
         try {
-            // Retrieves Bitmap
-            final Uri imageUri = Uri.parse(imagePath);
-            Bitmap originalBitmap = null;
-
-            if (imagePath.startsWith("content:/")) {
-                originalBitmap = MediaStore.Images.Media.getBitmap(this.cordova.getContext().getContentResolver(), imageUri);
-            } else {
-                originalBitmap = BitmapFactory.decodeFile(imageUri.getPath(), new BitmapFactory.Options());
+            // Reads only the dimensions first, so the full-size photo is never decoded
+            final BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            decodeImage(imagePath, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                throw new IOException("Could not read image dimensions");
             }
 
-            if (originalBitmap == null) {
+            // Decodes at the power-of-two sample size that brings the long side to MAX_IMAGE_SIDE or less
+            final BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, MAX_IMAGE_SIDE);
+            final Bitmap decodedBitmap = decodeImage(imagePath, options);
+            if (decodedBitmap == null) {
                 throw new IOException("Could not load image. Bitmap is null");
             }
-
-            // Compresses Bitmap
-            final ByteArrayOutputStream decodeStream = new ByteArrayOutputStream();
-            originalBitmap.compress(Bitmap.CompressFormat.JPEG, quality, decodeStream);
-
-            // Decides Output Path
-            final String outputFileName = String.format(Locale.US, "%d.jpg", imagePath.hashCode());
-            final File outputDir = cordova.getActivity().getCacheDir();
-            final String outputPath = outputDir + "/" + outputFileName;
-
-            // Saves File
-            final OutputStream tmpStream = new FileOutputStream(outputPath);
-            decodeStream.writeTo(tmpStream);
-            decodeStream.close();
-            tmpStream.close();
+            android.util.Log.d("ActualizeImagePicker", "copyImageToLocal: " + bounds.outWidth + "x" + bounds.outHeight
+                    + " decoded at inSampleSize=" + options.inSampleSize + " to " + decodedBitmap.getWidth() + "x" + decodedBitmap.getHeight());
 
             // Corrects the image rotation using bitmap metadata, if necessary
-            final Bitmap bitmap = handleImageRotation(imagePath, originalBitmap);
-            final OutputStream outputStream = new FileOutputStream(outputPath);
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 100, outputStream);
-            outputStream.close();
+            final Bitmap bitmap = handleImageRotation(imagePath, decodedBitmap);
+            if (bitmap != decodedBitmap) {
+                decodedBitmap.recycle();
+            }
+
+            // Decides Output Path
+            final String outputPath = newPickerFile("jpg").getPath();
+
+            // Compresses once, at the requested quality, after rotation
+            try (OutputStream outputStream = new FileOutputStream(outputPath)) {
+                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, outputStream)) {
+                    throw new IOException("Could not compress image");
+                }
+            } finally {
+                bitmap.recycle();
+            }
 
             return outputPath;
-        } catch (Exception e) {
+        } catch (Exception | OutOfMemoryError e) {
             e.printStackTrace();
             return null;
         }
+    }
+
+    /**
+     * Decodes an image from a content URI or a file path with the given options.
+     * With inJustDecodeBounds set, only the options' out fields are filled and null is returned.
+     */
+    private Bitmap decodeImage(final String imagePath, final BitmapFactory.Options options) throws IOException {
+        final Uri imageUri = Uri.parse(imagePath);
+        if (imagePath.startsWith("content:/")) {
+            try (InputStream inputStream = cordova.getContext().getContentResolver().openInputStream(imageUri)) {
+                if (inputStream == null) {
+                    throw new IOException("Could not open input stream for image");
+                }
+                return BitmapFactory.decodeStream(inputStream, null, options);
+            }
+        }
+        return BitmapFactory.decodeFile(imageUri.getPath(), options);
+    }
+
+    /**
+     * Returns a new, unique cache file for a picked image or video.
+     * Each pick gets its own file, so picking the same photo again never overwrites a copy
+     * that an earlier upload may still be reading.
+     */
+    private File newPickerFile(final String extension) {
+        final String name = String.format(Locale.US, "%s%d_%d.%s",
+                PICKER_FILE_PREFIX, System.currentTimeMillis(), PICKER_FILE_COUNTER.incrementAndGet(), extension);
+        return new File(cordova.getActivity().getCacheDir(), name);
+    }
+
+    /**
+     * Deletes picker copies older than PICKER_FILE_MAX_AGE_MS from the cache directory.
+     * Newer files are kept because an upload may still be reading them.
+     * Also removes copies left by earlier versions of this plugin ("<hash>.jpg" and "video_<time>_<hash>.<ext>").
+     */
+    private void cleanUpOldPickerFiles() {
+        try {
+            final File[] files = cordova.getActivity().getCacheDir().listFiles();
+            if (files == null) {
+                return;
+            }
+            final long cutoff = System.currentTimeMillis() - PICKER_FILE_MAX_AGE_MS;
+            int deleted = 0;
+            for (File file : files) {
+                final String name = file.getName();
+                final boolean isPickerFile = name.startsWith(PICKER_FILE_PREFIX)
+                        || name.matches("-?\\d+\\.jpg")
+                        || name.matches("video_\\d+_-?\\d+\\.[a-z0-9]+");
+                if (isPickerFile && file.isFile() && file.lastModified() < cutoff && file.delete()) {
+                    deleted++;
+                }
+            }
+            if (deleted > 0) {
+                android.util.Log.d("ActualizeImagePicker", "cleanUpOldPickerFiles: deleted " + deleted + " old picker files");
+            }
+        } catch (Exception e) {
+            // Cleanup is best effort and must never fail a pick
+            e.printStackTrace();
+        }
+    }
+
+    /**
+     * Returns the smallest power-of-two sample size that brings the longer side to maxSide or less.
+     */
+    private static int calculateInSampleSize(final int width, final int height, final int maxSide) {
+        final int longSide = Math.max(width, height);
+        int inSampleSize = 1;
+        while (longSide / inSampleSize > maxSide) {
+            inSampleSize *= 2;
+        }
+        return inSampleSize;
     }
 
     private Bitmap handleImageRotation(String imagePath, Bitmap bitmap) {
@@ -472,14 +572,17 @@ public class ActualizeImagePicker extends CordovaPlugin {
             ExifInterface ei;
 
             if (imagePath.startsWith("content:/")) {
-                InputStream inputStream = cordova
+                try (InputStream inputStream = cordova
                         .getContext()
                         .getContentResolver()
-                        .openInputStream(Uri.parse(imagePath));
-
-                ei = new ExifInterface(inputStream);
+                        .openInputStream(Uri.parse(imagePath))) {
+                    if (inputStream == null) {
+                        return bitmap;
+                    }
+                    ei = new ExifInterface(inputStream);
+                }
             } else {
-                ei = new ExifInterface(imagePath);
+                ei = new ExifInterface(Uri.parse(imagePath).getPath());
             }
 
             int orientation = ei.getAttributeInt(ExifInterface.TAG_ORIENTATION,
@@ -578,10 +681,7 @@ public class ActualizeImagePicker extends CordovaPlugin {
             }
 
             // Generate output path
-            final String outputFileName = String.format(Locale.US, "video_%d_%d.%s",
-                System.currentTimeMillis(), videoUri.hashCode(), extension);
-            final File outputDir = cordova.getActivity().getCacheDir();
-            final String outputPath = outputDir + "/" + outputFileName;
+            final String outputPath = newPickerFile(extension).getPath();
 
             // Copy the video file
             InputStream inputStream = cordova.getContext().getContentResolver().openInputStream(uri);
